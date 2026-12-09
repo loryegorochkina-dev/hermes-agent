@@ -45,7 +45,27 @@ jobs:
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
         run: |
           set -euo pipefail
-          if timeout --signal=TERM --kill-after=10s 150s .venv/bin/python -u - <<'PY'
+          printf '%s\\n' '[LIVE_DIAG] phase=gemini_api_preflight_start'
+          set +e
+          http_status="$(curl --silent --show-error --connect-timeout 10 --max-time 35 \\
+            --output "$RUNNER_TEMP/gemini-preflight.json" --write-out '%{http_code}' \\
+            'https://generativelanguage.googleapis.com/v1beta/openai/chat/completions' \\
+            -H "Authorization: Bearer $GEMINI_API_KEY" \\
+            -H 'Content-Type: application/json' \\
+            --data '{"model":"gemini-3.8-flash","messages":[{"role":"user","content":"Reply with OK only."}],"max_tokens":8}')"
+          curl_status=$?
+          set -e
+          if [ "$curl_status" -ne 0 ]; then
+            printf '[LIVE_DIAG] phase=gemini_api_preflight_transport_error curl_exit=%s\\n' "$curl_status"
+            exit "$curl_status"
+          fi
+          printf '[LIVE_DIAG] phase=gemini_api_preflight_response http_status=%s\\n' "$http_status"
+          if [ "$http_status" != "200" ]; then
+            python3 -c 'import json; d=json.load(open("'"$RUNNER_TEMP"'/gemini-preflight.json")); e=d.get("error",{}); print("[LIVE_DIAG] api_error_code="+str(e.get("code","unknown"))+" api_error_status="+str(e.get("status","unknown")))'
+            exit 1
+          fi
+          printf '%s\\n' '[LIVE_DIAG] phase=gemini_api_preflight_pass'
+          if timeout --signal=TERM --kill-after=5s 100s .venv/bin/python -u - <<'PY'
           import contextlib
           import io
           import json
@@ -73,7 +93,7 @@ jobs:
           home = Path(os.environ["HERMES_HOME"])
           config = home / "config.yaml"
           with config.open("a") as f:
-              f.write("\nmodel:\n  default: gemini-3.8-flash\n  provider: gemini\n  base_url: https://generativelanguage.googleapis.com/v1beta\nagent:\n  run_budget_seconds: 80\n")
+              f.write("\nmodel:\n  default: gemini-3.8-flash\n  provider: gemini\n  base_url: https://generativelanguage.googleapis.com/v1beta/openai/\nagent:\n  run_budget_seconds: 80\nproviders:\n  gemini:\n    request_timeout_seconds: 45\n    stale_timeout_seconds: 60\n")
           sink = io.StringIO()
           try:
               phase("plugin_discovery_start")
@@ -87,7 +107,7 @@ jobs:
               phase("plugin_discovery_complete")
               with contextlib.redirect_stdout(sink), contextlib.redirect_stderr(sink):
                   agent = AIAgent(provider="gemini", model="gemini-3.8-flash",
-                      base_url="https://generativelanguage.googleapis.com/v1beta",
+                      base_url="https://generativelanguage.googleapis.com/v1beta/openai/",
                       api_key=os.environ["GEMINI_API_KEY"],
                       enabled_toolsets=["agency_agents"], max_iterations=5,
                       run_budget_seconds=80, max_tokens=600, skip_context_files=True,
