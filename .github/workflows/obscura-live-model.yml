@@ -12,7 +12,7 @@ jobs:
   live:
     if: github.repository == 'loryegorochkina-dev/hermes-agent'
     runs-on: ubuntu-24.04
-    timeout-minutes: 12
+    timeout-minutes: 6
     environment: obscura-hermes-live
     env:
       HERMES_HOME: ${{ github.workspace }}/hermes-lab
@@ -45,23 +45,38 @@ jobs:
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
         run: |
           set -euo pipefail
-          .venv/bin/python - <<'PY'
+          if timeout --signal=TERM --kill-after=10s 150s .venv/bin/python -u - <<'PY'
           import contextlib
           import io
           import json
           import os
+          import sys
           from pathlib import Path
+          
+          def phase(name):
+              print(f"[LIVE_DIAG] phase={name}", file=sys.__stdout__, flush=True)
+          
+          def tool_started(call_id, function_name, arguments):
+              del call_id, arguments
+              if function_name in {"agency_agents_search", "agency_agents_inspect", "agency_agents_load", "agency_agents_delegate"}:
+                  phase(f"tool_start:{function_name}")
+          
+          def tool_completed(call_id, function_name, arguments, result):
+              del call_id, arguments, result
+              if function_name in {"agency_agents_search", "agency_agents_inspect", "agency_agents_load", "agency_agents_delegate"}:
+                  phase(f"tool_complete:{function_name}")
+          
+          phase("secret_check")
           if not os.environ.get("GEMINI_API_KEY"):
               raise SystemExit("BLOCKED: missing environment secret GEMINI_API_KEY")
+          phase("secret_present")
           home = Path(os.environ["HERMES_HOME"])
           config = home / "config.yaml"
           with config.open("a") as f:
               f.write("\nmodel:\n  default: gemini-3.8-flash\n  provider: gemini\n  base_url: https://generativelanguage.googleapis.com/v1beta\nagent:\n  run_budget_seconds: 80\n")
-          # The only input is a synthetic, non-confidential test.
-          # Only the Agency toolset is available to the parent agent.
-          # Never log credentials, raw exceptions, or provider request bodies.
           sink = io.StringIO()
           try:
+              phase("plugin_discovery_start")
               with contextlib.redirect_stdout(sink), contextlib.redirect_stderr(sink):
                   from hermes_cli.plugins import discover_plugins
                   from tools.registry import registry
@@ -69,21 +84,30 @@ jobs:
                   discover_plugins()
                   names = set(registry.get_tool_names_for_toolset("agency_agents"))
                   assert {"agency_agents_search", "agency_agents_inspect", "agency_agents_load", "agency_agents_delegate"} <= names
+              phase("plugin_discovery_complete")
+              with contextlib.redirect_stdout(sink), contextlib.redirect_stderr(sink):
                   agent = AIAgent(provider="gemini", model="gemini-3.8-flash",
                       base_url="https://generativelanguage.googleapis.com/v1beta",
                       api_key=os.environ["GEMINI_API_KEY"],
                       enabled_toolsets=["agency_agents"], max_iterations=5,
                       run_budget_seconds=80, max_tokens=600, skip_context_files=True,
-                      skip_memory=True, skip_background_review=True, quiet_mode=True)
+                      skip_memory=True, skip_background_review=True, quiet_mode=True,
+                      tool_start_callback=tool_started,
+                      tool_complete_callback=tool_completed)
                   try:
+                      phase("conversation_start")
                       result = agent.run_conversation(
                           "This is a synthetic test. Use agency_agents_search with query 'software architect' and division 'engineering'. "
                           "Then use agency_agents_delegate exactly once with the returned software-architect slug. "
                           "Ask that specialist to explain in one sentence the difference between a web client and an API server. "
                           "The specialist must not use tools, network or files. Return a brief summary.")
+                      phase("conversation_returned")
                   finally:
+                      phase("agent_close_start")
                       agent.close()
+                      phase("agent_close_complete")
           except Exception as exc:
+              phase("python_exception")
               print("BLOCKED:", type(exc).__name__)
               raise SystemExit(1) from None
           calls = {}
@@ -107,7 +131,17 @@ jobs:
           searched = any(x.get("success") is True for x in responses.get("agency_agents_search", []))
           delegated = any(x.get("success") is True and x.get("delegated") is True and not x.get("pending") and x.get("subagent_id") and x.get("result") for x in responses.get("agency_agents_delegate", []))
           completed = result.get("completed") is True and not result.get("partial") and bool(result.get("final_response")) and not result.get("error")
-          print(json.dumps({"hermes_plugin": "PASS", "agent_completed": completed, "real_search": bool(searched), "real_delegation": bool(delegated)}, ensure_ascii=False))
+          print(json.dumps({"hermes_plugin": "PASS", "agent_completed": completed, "real_search": bool(searched), "real_delegation": bool(delegated)}, ensure_ascii=False), file=sys.__stdout__, flush=True)
           if not (completed and searched and delegated):
               raise SystemExit("PARTIAL: live agent/delegation acceptance not established")
           PY
+          then
+            :
+          else
+            probe_status=$?
+            if [ "$probe_status" -eq 124 ] || [ "$probe_status" -eq 137 ]; then
+              printf '%s\n' '[LIVE_DIAG] hard_timeout=150s'
+              exit 124
+            fi
+            exit "$probe_status"
+          fi
