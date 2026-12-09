@@ -1,3 +1,4 @@
 OBSCURA LIVE MODEL CONNECTION DIAGNOSTIC 002
 2026-12-09
 Direct Gemini API preflight plus corrected OpenAI-compatible base URL 2026-12-09.
+Rerun after correcting preflight shell escaping 2026-12-09.
