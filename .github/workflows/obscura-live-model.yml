@@ -1,0 +1,113 @@
+name: OBSCURA Hermes live model smoke
+'on':
+  push:
+    branches: [obscura-live-model-001]
+    paths: ['.obscura-live-model-trigger']
+permissions:
+  contents: read
+concurrency:
+  group: obscura-hermes-live-model
+  cancel-in-progress: false
+jobs:
+  live:
+    if: github.repository == 'loryegorochkina-dev/hermes-agent'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    environment: obscura-hermes-live
+    env:
+      HERMES_HOME: ${{ github.workspace }}/hermes-lab
+      HERMES_API_TIMEOUT: '45'
+      HERMES_REV: 1e801ff623d4ddb31601cfe4ed8354b563ae9d8e
+      AGENCY_REV: dca2ec4dfad654e7e0b355786aa79566ecdeb7d1
+    steps:
+      - name: Prepare pinned source and dependencies (no secrets)
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$HERMES_HOME"
+          git init -q hermes
+          git -C hermes fetch --depth 1 https://github.com/loryegorochkina-dev/hermes-agent.git "$HERMES_REV"
+          git -C hermes checkout --detach FETCH_HEAD
+          test "$(git -C hermes rev-parse HEAD)" = "$HERMES_REV"
+          git init -q agency
+          git -C agency fetch --depth 1 https://github.com/loryegorochkina-dev/agency-agents.git "$AGENCY_REV"
+          git -C agency checkout --detach FETCH_HEAD
+          test "$(git -C agency rev-parse HEAD)" = "$AGENCY_REV"
+          python3 -m venv bootstrap
+          bootstrap/bin/pip --disable-pip-version-check install uv==0.13.7
+          bootstrap/bin/uv python install 3.14.10
+          (cd hermes && ../bootstrap/bin/uv sync --frozen --no-dev --no-install-project --python 3.14.10)
+          (cd agency && bash scripts/convert.sh --tool hermes && bash scripts/install.sh --tool hermes)
+      - name: Live Gemini agent and specialist acceptance
+        shell: bash
+        working-directory: hermes
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+        run: |
+          set -euo pipefail
+          .venv/bin/python - <<'PY'
+          import contextlib
+          import io
+          import json
+          import os
+          from pathlib import Path
+          if not os.environ.get("GEMINI_API_KEY"):
+              raise SystemExit("BLOCKED: missing environment secret GEMINI_API_KEY")
+          home = Path(os.environ["HERMES_HOME"])
+          config = home / "config.yaml"
+          with config.open("a") as f:
+              f.write("\nmodel:\n  default: gemini-3.8-flash\n  provider: gemini\n  base_url: https://generativelanguage.googleapis.com/v1beta\nagent:\n  run_budget_seconds: 80\n")
+          # The only input is a synthetic, non-confidential test.
+          # Only the Agency toolset is available to the parent agent.
+          # Never log credentials, raw exceptions, or provider request bodies.
+          sink = io.StringIO()
+          try:
+              with contextlib.redirect_stdout(sink), contextlib.redirect_stderr(sink):
+                  from hermes_cli.plugins import discover_plugins
+                  from tools.registry import registry
+                  from run_agent import AIAgent
+                  discover_plugins()
+                  names = set(registry.get_tool_names_for_toolset("agency_agents"))
+                  assert {"agency_agents_search", "agency_agents_inspect", "agency_agents_load", "agency_agents_delegate"} <= names
+                  agent = AIAgent(provider="gemini", model="gemini-3.8-flash",
+                      base_url="https://generativelanguage.googleapis.com/v1beta",
+                      api_key=os.environ["GEMINI_API_KEY"],
+                      enabled_toolsets=["agency_agents"], max_iterations=5,
+                      run_budget_seconds=80, max_tokens=600, skip_context_files=True,
+                      skip_memory=True, skip_background_review=True, quiet_mode=True)
+                  try:
+                      result = agent.run_conversation(
+                          "This is a synthetic test. Use agency_agents_search with query 'software architect' and division 'engineering'. "
+                          "Then use agency_agents_delegate exactly once with the returned software-architect slug. "
+                          "Ask that specialist to explain in one sentence the difference between a web client and an API server. "
+                          "The specialist must not use tools, network or files. Return a brief summary.")
+                  finally:
+                      agent.close()
+          except Exception as exc:
+              print("BLOCKED:", type(exc).__name__)
+              raise SystemExit(1) from None
+          calls = {}
+          responses = {}
+          for msg in result.get("messages", []):
+              if not isinstance(msg, dict):
+                  continue
+              if msg.get("role") == "assistant":
+                  for call in msg.get("tool_calls") or []:
+                      if isinstance(call, dict):
+                          calls[call.get("id")] = (call.get("function") or {}).get("name")
+              elif msg.get("role") == "tool":
+                  name = calls.get(msg.get("tool_call_id")) or msg.get("name")
+                  try:
+                      data = msg.get("content")
+                      data = json.loads(data) if isinstance(data, str) else data
+                      if isinstance(data, dict):
+                          responses.setdefault(name, []).append(data)
+                  except (TypeError, ValueError):
+                      pass
+          searched = any(x.get("success") is True for x in responses.get("agency_agents_search", []))
+          delegated = any(x.get("success") is True and x.get("delegated") is True and not x.get("pending") and x.get("subagent_id") and x.get("result") for x in responses.get("agency_agents_delegate", []))
+          completed = result.get("completed") is True and not result.get("partial") and bool(result.get("final_response")) and not result.get("error")
+          print(json.dumps({"hermes_plugin": "PASS", "agent_completed": completed, "real_search": bool(searched), "real_delegation": bool(delegated)}, ensure_ascii=False))
+          if not (completed and searched and delegated):
+              raise SystemExit("PARTIAL: live agent/delegation acceptance not established")
+          PY
